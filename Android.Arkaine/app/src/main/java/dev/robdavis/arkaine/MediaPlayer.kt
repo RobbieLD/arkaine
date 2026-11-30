@@ -2,6 +2,8 @@ package dev.robdavis.arkaine
 
 import android.content.Context
 import androidx.media3.common.Player
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -34,6 +36,9 @@ private fun formatTime(seconds: Int): String {
 class AudioController(context: Context) {
     val player: ExoPlayer = ExoPlayer.Builder(context)
         .setMediaSourceFactory(DefaultMediaSourceFactory(OkHttpDataSource.Factory(context.arkaine.client)))
+        // Pause for calls/other apps and when headphones are unplugged.
+        .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
+        .setHandleAudioBecomingNoisy(true)
         .build()
     var current by mutableStateOf<String?>(null)
     var playing by mutableStateOf(false)
@@ -190,7 +195,10 @@ fun MediaPlayer(file: ArkaineFile, modifier: Modifier = Modifier) {
 
     val player = remember(file.streamUrl) {
         val factory = DefaultMediaSourceFactory(OkHttpDataSource.Factory(context.arkaine.client))
-        ExoPlayer.Builder(context).setMediaSourceFactory(factory).build().apply {
+        ExoPlayer.Builder(context).setMediaSourceFactory(factory)
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).build(), true)
+            .setHandleAudioBecomingNoisy(true)
+            .build().apply {
             setMediaItem(MediaItem.fromUri(file.streamUrl)); prepare(); playWhenReady = true
         }
     }

@@ -1,7 +1,6 @@
 package dev.robdavis.arkaine
 
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
@@ -24,15 +23,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.media3.common.MediaItem
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -58,7 +51,7 @@ class MainActivity : FragmentActivity() {
     }
 }
 
-private enum class Screen { Loading, Login, Locked, Browser }
+private enum class Screen { Loading, Login, Browser }
 
 @Composable
 fun Root() {
@@ -66,46 +59,43 @@ fun Root() {
     val activity = LocalContext.current as FragmentActivity
     val scope = rememberCoroutineScope()
     var screen by remember { mutableStateOf(Screen.Loading) }
+    var locked by remember { mutableStateOf(false) }
 
-    fun lockIfEnabled(): Screen =
-        if (app.cookieJar.biometricLock && activity.canAuthenticate()) Screen.Locked else Screen.Browser
+    fun lockEnabled() = app.cookieJar.biometricLock && activity.canAuthenticate()
 
     LaunchedEffect(Unit) {
-        screen = if (app.cookieJar.baseUrl.isNotBlank() && runCatching { app.api.isLoggedIn() }.getOrDefault(false))
-            lockIfEnabled() else Screen.Login
+        val signedIn = app.cookieJar.baseUrl.isNotBlank() && runCatching { app.api.isLoggedIn() }.getOrDefault(false)
+        locked = signedIn && lockEnabled()
+        screen = if (signedIn) Screen.Browser else Screen.Login
     }
 
-    // Re-lock whenever the app returns from the background.
+    // Re-lock whenever the app goes to the background.
     DisposableEffect(activity) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP && screen == Screen.Browser) screen = lockIfEnabled()
+            if (event == Lifecycle.Event.ON_STOP && screen == Screen.Browser && lockEnabled()) locked = true
         }
         activity.lifecycle.addObserver(observer)
         onDispose { activity.lifecycle.removeObserver(observer) }
     }
 
+    fun signOut() {
+        scope.launch {
+            app.api.logout()
+            app.cookieJar.clear()
+            app.clearImageCache()
+            locked = false
+            screen = Screen.Login
+        }
+    }
+
     when (screen) {
         Screen.Loading -> Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
         Screen.Login -> LoginScreen { screen = Screen.Browser }
-        Screen.Locked -> LockScreen(
-            onUnlocked = { screen = Screen.Browser },
-            onSignOut = {
-                scope.launch {
-                    app.api.logout()
-                    app.cookieJar.clear()
-                    app.clearImageCache()
-                    screen = Screen.Login
-                }
-            }
-        )
-        Screen.Browser -> BrowserScreen(onSignedOut = { screen = Screen.Login }, onLogout = {
-            scope.launch {
-                app.api.logout()
-                app.cookieJar.clear()
-                app.clearImageCache()
-                screen = Screen.Login
-            }
-        })
+        Screen.Browser -> Box(Modifier.fillMaxSize()) {
+            // The browser stays composed under the lock so the current folder, scroll position and audio survive.
+            BrowserScreen(onSignedOut = { locked = false; screen = Screen.Login }, onLogout = ::signOut)
+            if (locked) LockScreen(onUnlocked = { locked = false }, onSignOut = ::signOut)
+        }
     }
 }
 
@@ -116,13 +106,17 @@ fun LockScreen(onUnlocked: () -> Unit, onSignOut: () -> Unit) {
     val unlock = { activity.promptUnlock(onUnlocked) { message = it } }
 
     LaunchedEffect(Unit) { unlock() }
+    BackHandler { activity.finish() }
 
+    // Opaque surface hides the content underneath and swallows its touches.
+    Surface(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize().padding(24.dp), Arrangement.Center, Alignment.CenterHorizontally) {
         Text("Arkaine is locked", style = MaterialTheme.typography.headlineSmall)
         message?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp)) }
         Spacer(Modifier.height(16.dp))
         Button({ unlock() }) { Text("Unlock") }
         TextButton(onSignOut) { Text("Sign out") }
+    }
     }
 }
 
@@ -205,14 +199,15 @@ fun BrowserScreen(onSignedOut: () -> Unit, onLogout: () -> Unit) {
         } else if (loading) return
         loading = true
         if (force) refreshing = true
+        val folder = path
         job = scope.launch {
             try {
                 if (reset && !force) { items.clear(); next = null }
-                val res = app.api.files(path, if (reset) null else next)
+                val res = app.api.files(folder, if (reset) null else next)
                 if (reset) items.clear()
                 items.addAll(res.files.map { ArkaineFile(it, app.api.base) })
                 next = res.nextFileName?.takeIf { it.isNotBlank() }
-                app.folderCache[path] = items.toList() to next
+                app.folderCache[folder] = items.toList() to next
                 error = null
             } catch (e: UnauthorizedException) {
                 app.cookieJar.clear(); onSignedOut()
@@ -221,13 +216,25 @@ fun BrowserScreen(onSignedOut: () -> Unit, onLogout: () -> Unit) {
             } catch (e: Exception) {
                 error = e.message
             } finally {
-                loading = false
-                refreshing = false
+                // A cancelled load finishes after its replacement has started; don't clobber the new one's state.
+                if (job == coroutineContext[Job]) {
+                    loading = false
+                    refreshing = false
+                }
             }
         }
     }
 
-    LaunchedEffect(path) { load(true) }
+    // Remember each folder's scroll position so going back returns to where you were.
+    val scrollPositions = remember { mutableMapOf<String, Pair<Int, Int>>() }
+    val shownPath = remember { arrayOf<String?>(null) }
+    LaunchedEffect(path) {
+        shownPath[0]?.let { scrollPositions[it] = gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset }
+        shownPath[0] = path
+        load(true)
+        val (index, offset) = scrollPositions[path] ?: (0 to 0)
+        gridState.scrollToItem(index, offset)
+    }
 
     val audio = remember { AudioController(app) }
     DisposableEffect(Unit) { onDispose { audio.release() } }
@@ -312,7 +319,6 @@ fun Viewer(file: ArkaineFile, images: List<ArkaineFile>, onChange: (ArkaineFile?
     val context = LocalContext.current
     val app = LocalContext.current.arkaine
     val scope = rememberCoroutineScope()
-    var favourite by remember(file.fileName) { mutableStateOf(file.favourite) }
 
     Box(Modifier.fillMaxSize()) {
         when {
@@ -339,7 +345,10 @@ fun Viewer(file: ArkaineFile, images: List<ArkaineFile>, onChange: (ArkaineFile?
                                     // Single-finger drags only pan once zoomed in.
                                     if (event.changes.size > 1 || scale > 1f) {
                                         scale = (scale * zoom).coerceIn(1f, 8f)
-                                        offset = if (scale == 1f) Offset.Zero else offset + pan
+                                        // Keep the scaled image covering the view instead of drifting off screen.
+                                        val maxX = size.width * (scale - 1) / 2
+                                        val maxY = size.height * (scale - 1) / 2
+                                        offset = (offset + pan).let { Offset(it.x.coerceIn(-maxX, maxX), it.y.coerceIn(-maxY, maxY)) }
                                         event.changes.forEach { it.consume() }
                                     }
                                 } while (event.changes.any { it.pressed })
@@ -359,9 +368,14 @@ fun Viewer(file: ArkaineFile, images: List<ArkaineFile>, onChange: (ArkaineFile?
         }
         Row(Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(8.dp)) {
             TextButton({
-                favourite = !favourite
-                scope.launch { runCatching { app.api.setFavourite(file.fileName, favourite) } }
-            }) { Text(if (favourite) "Unfavourite" else "Favourite") }
+                val target = !file.favourite
+                file.favourite = target
+                scope.launch {
+                    runCatching { app.api.setFavourite(file.fileName, target) }
+                        .onSuccess { app.folderCache.keys.removeAll { it.startsWith("Favourites") } }
+                        .onFailure { file.favourite = !target }
+                }
+            }) { Text(if (file.favourite) "Unfavourite" else "Favourite") }
             TextButton({ onChange(null) }) { Text("Close") }
         }
     }

@@ -1,6 +1,9 @@
 package dev.robdavis.arkaine.data
 
 import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -52,7 +55,8 @@ class ArkaineFile(val raw: B2File, private val base: String) {
     val isImage = type.startsWith("image")
     val isVideo = type.startsWith("video")
     val isAudio = type.startsWith("audio")
-    val favourite = raw.favourite
+    // Mutable so a toggle in the viewer is reflected when the same item is reopened.
+    var favourite by mutableStateOf(raw.favourite)
     val streamUrl = "$base/stream/${encodePath(fileName)}"
     val thumbUrl: String? = when {
         raw.preview.isNotBlank() -> "$base/preview/${encodePath(raw.preview)}"
