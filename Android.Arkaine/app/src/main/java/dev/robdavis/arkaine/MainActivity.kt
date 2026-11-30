@@ -35,6 +35,17 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
+import coil3.request.ImageRequest
+import coil3.size.Size as CoilSize
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.style.TextAlign
 import dev.robdavis.arkaine.data.ArkaineFile
 import dev.robdavis.arkaine.data.UnauthorizedException
 import kotlinx.coroutines.launch
@@ -178,6 +189,7 @@ fun BrowserScreen(onSignedOut: () -> Unit, onLogout: () -> Unit) {
     val activity = LocalContext.current as FragmentActivity
     var lockOn by remember { mutableStateOf(app.cookieJar.biometricLock) }
     var job by remember { mutableStateOf<Job?>(null) }
+    var refreshing by remember { mutableStateOf(false) }
 
     // force bypasses the in-memory folder cache (pull to refresh); more=true appends the next page.
     fun load(reset: Boolean, force: Boolean = false) {
@@ -191,10 +203,12 @@ fun BrowserScreen(onSignedOut: () -> Unit, onLogout: () -> Unit) {
             }
         } else if (loading) return
         loading = true
+        if (force) refreshing = true
         job = scope.launch {
             try {
-                if (reset) { items.clear(); next = null }
-                val res = app.api.files(path, next)
+                if (reset && !force) { items.clear(); next = null }
+                val res = app.api.files(path, if (reset) null else next)
+                if (reset) items.clear()
                 items.addAll(res.files.map { ArkaineFile(it, app.api.base) })
                 next = res.nextFileName?.takeIf { it.isNotBlank() }
                 app.folderCache[path] = items.toList() to next
@@ -207,6 +221,7 @@ fun BrowserScreen(onSignedOut: () -> Unit, onLogout: () -> Unit) {
                 error = e.message
             } finally {
                 loading = false
+                refreshing = false
             }
         }
     }
@@ -242,16 +257,19 @@ fun BrowserScreen(onSignedOut: () -> Unit, onLogout: () -> Unit) {
         }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Text("/", Modifier.clickable { path = "" }, style = MaterialTheme.typography.titleSmall)
+            Text("/", Modifier.clickable { path = "" }.padding(vertical = 6.dp), style = MaterialTheme.typography.titleSmall)
             val parts = path.split('/').filter { it.isNotEmpty() }
             parts.forEachIndexed { i, part ->
                 val target = parts.take(i + 1).joinToString("/") + "/"
-                Text(" $part /", Modifier.clickable { path = target }, style = MaterialTheme.typography.titleSmall)
+                Text(" ")
+                Text(part, Modifier.clickable { path = target }.padding(vertical = 6.dp),
+                    style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                Text(" /", style = MaterialTheme.typography.titleSmall)
             }
         }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(8.dp)) }
-        PullToRefreshBox(isRefreshing = loading && items.isNotEmpty() && next == null, onRefresh = { load(true, force = true) },
-            modifier = Modifier.fillMaxSize()) {
+        PullToRefreshBox(isRefreshing = refreshing, onRefresh = { load(true, force = true) },
+            modifier = Modifier.weight(1f).fillMaxWidth()) {
             LazyVerticalGrid(GridCells.Adaptive(120.dp), Modifier.fillMaxSize(), gridState,
                 contentPadding = PaddingValues(4.dp)) {
                 itemsIndexed(items, key = { i, f -> "$i${f.fileName}" }) { _, file ->
@@ -275,11 +293,16 @@ fun BrowserScreen(onSignedOut: () -> Unit, onLogout: () -> Unit) {
             }
             if (loading && items.isEmpty()) CircularProgressIndicator(Modifier.align(Alignment.Center))
         }
+        val context = LocalContext.current
+        val version = remember { runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() }
+        Text("Arkaine v${version ?: "?"}", Modifier.fillMaxWidth().navigationBarsPadding().padding(4.dp),
+            style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
     }
 }
 
 @Composable
 fun Viewer(file: ArkaineFile, images: List<ArkaineFile>, onChange: (ArkaineFile?) -> Unit) {
+    val context = LocalContext.current
     val app = LocalContext.current.arkaine
     val scope = rememberCoroutineScope()
     var favourite by remember(file.fileName) { mutableStateOf(file.favourite) }
@@ -289,7 +312,34 @@ fun Viewer(file: ArkaineFile, images: List<ArkaineFile>, onChange: (ArkaineFile?
             file.isVideo || file.isAudio -> MediaPlayer(file, Modifier.fillMaxSize().statusBarsPadding().padding(top = 48.dp))
             file.isImage -> {
                 var imageLoading by remember(file.fileName) { mutableStateOf(true) }
-                AsyncImage(file.streamUrl, file.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit,
+                var scale by remember(file.fileName) { mutableFloatStateOf(1f) }
+                var offset by remember(file.fileName) { mutableStateOf(Offset.Zero) }
+                val request = remember(file.streamUrl) {
+                    ImageRequest.Builder(context).data(file.streamUrl).size(CoilSize(4096, 4096)).build()
+                }
+                AsyncImage(request, file.name,
+                    Modifier.fillMaxSize()
+                        .pointerInput(file.fileName) {
+                            detectTapGestures(onDoubleTap = { scale = 1f; offset = Offset.Zero })
+                        }
+                        .pointerInput(file.fileName) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val zoom = event.calculateZoom()
+                                    val pan = event.calculatePan()
+                                    // Single-finger drags only pan once zoomed in.
+                                    if (event.changes.size > 1 || scale > 1f) {
+                                        scale = (scale * zoom).coerceIn(1f, 8f)
+                                        offset = if (scale == 1f) Offset.Zero else offset + pan
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            }
+                        }
+                        .graphicsLayer(scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y),
+                    contentScale = ContentScale.Fit,
                     onState = { imageLoading = it is AsyncImagePainter.State.Loading })
                 if (imageLoading) CircularProgressIndicator(Modifier.align(Alignment.Center))
                 val index = images.indexOfFirst { it.fileName == file.fileName }
