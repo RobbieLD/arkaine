@@ -2,6 +2,7 @@ package dev.robdavis.arkaine.data
 
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -39,6 +40,8 @@ data class FilesResponse(val files: List<B2File> = emptyList(), val nextFileName
 
 class UnauthorizedException : IOException("Not signed in")
 
+class ServerException(val code: Int) : IOException("Server returned $code")
+
 fun encodePath(path: String) = path.split('/').joinToString("/") { Uri.encode(it) }
 
 class ArkaineFile(val raw: B2File, private val base: String) {
@@ -72,7 +75,7 @@ class ArkaineApi(private val client: OkHttpClient, private val baseUrl: () -> St
     private suspend fun exec(request: Request): String = withContext(Dispatchers.IO) {
         client.newCall(request).execute().use { response ->
             if (response.code == 401) throw UnauthorizedException()
-            if (!response.isSuccessful) throw IOException("Server returned ${response.code}")
+            if (!response.isSuccessful) throw ServerException(response.code)
             response.body?.string().orEmpty()
         }
     }
@@ -110,7 +113,20 @@ class ArkaineApi(private val client: OkHttpClient, private val baseUrl: () -> St
         runCatching { exec(Request.Builder().url(url("/logout")).get().build()) }
     }
 
+    // The server occasionally returns a transient 5xx for a folder that works on the next request.
     suspend fun files(prefix: String, start: String?): FilesResponse {
+        var attempt = 0
+        while (true) {
+            try {
+                return filesOnce(prefix, start)
+            } catch (e: ServerException) {
+                if (e.code < 500 || ++attempt >= 3) throw e
+                delay(400L * attempt)
+            }
+        }
+    }
+
+    private suspend fun filesOnce(prefix: String, start: String?): FilesResponse {
         val text = exec(
             Request.Builder().url(url("/files")).post(
                 body(
@@ -125,6 +141,17 @@ class ArkaineApi(private val client: OkHttpClient, private val baseUrl: () -> St
             files = response.files.filter { !it.fileName.endsWith("thumb.jpg") && !it.fileName.endsWith(".bzEmpty") }
         )
     }
+
+    suspend fun addTag(name: String, fileName: String, seconds: Int): List<Tag> = tags(
+        Request.Builder().url(url("/tags/add")).post(
+            body("name" to JsonPrimitive(name), "fileName" to JsonPrimitive(fileName), "timeStamp" to JsonPrimitive(seconds))
+        ).build()
+    )
+
+    suspend fun deleteTag(id: Int): List<Tag> =
+        tags(Request.Builder().url(url("/tags/delete/$id")).delete().build())
+
+    private suspend fun tags(request: Request): List<Tag> = json.decodeFromString(exec(request))
 
     suspend fun setFavourite(fileName: String, favourite: Boolean) {
         val payload = body("fileName" to JsonPrimitive(fileName))

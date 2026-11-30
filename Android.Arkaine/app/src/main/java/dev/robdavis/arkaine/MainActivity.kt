@@ -5,6 +5,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -29,6 +34,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
+import coil3.compose.AsyncImagePainter
 import dev.robdavis.arkaine.data.ArkaineFile
 import dev.robdavis.arkaine.data.UnauthorizedException
 import kotlinx.coroutines.launch
@@ -157,6 +163,7 @@ fun LoginScreen(onDone: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrowserScreen(onSignedOut: () -> Unit, onLogout: () -> Unit) {
     val app = LocalContext.current.arkaine
@@ -170,19 +177,32 @@ fun BrowserScreen(onSignedOut: () -> Unit, onLogout: () -> Unit) {
     val gridState = rememberLazyGridState()
     val activity = LocalContext.current as FragmentActivity
     var lockOn by remember { mutableStateOf(app.cookieJar.biometricLock) }
+    var job by remember { mutableStateOf<Job?>(null) }
 
-    fun load(reset: Boolean) {
-        if (loading) return
+    // force bypasses the in-memory folder cache (pull to refresh); more=true appends the next page.
+    fun load(reset: Boolean, force: Boolean = false) {
+        if (reset) {
+            job?.cancel()
+            val cached = app.folderCache[path]
+            if (cached != null && !force) {
+                items.clear(); items.addAll(cached.first); next = cached.second
+                error = null; loading = false
+                return
+            }
+        } else if (loading) return
         loading = true
-        scope.launch {
+        job = scope.launch {
             try {
                 if (reset) { items.clear(); next = null }
                 val res = app.api.files(path, next)
                 items.addAll(res.files.map { ArkaineFile(it, app.api.base) })
                 next = res.nextFileName?.takeIf { it.isNotBlank() }
+                app.folderCache[path] = items.toList() to next
                 error = null
             } catch (e: UnauthorizedException) {
                 app.cookieJar.clear(); onSignedOut()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 error = e.message
             } finally {
@@ -210,31 +230,50 @@ fun BrowserScreen(onSignedOut: () -> Unit, onLogout: () -> Unit) {
     }
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
-        Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("/$path", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextButton({ path = "" }) { Text("Home") }
             TextButton({ path = if (path.startsWith("Favourites")) "" else "Favourites" }) { Text("Favourites") }
+            Spacer(Modifier.weight(1f))
             TextButton({
                 if (lockOn) { app.cookieJar.biometricLock = false; lockOn = false }
                 else activity.promptUnlock({ app.cookieJar.biometricLock = true; lockOn = true }) { error = it }
             }, enabled = lockOn || activity.canAuthenticate()) { Text(if (lockOn) "Lock: on" else "Lock: off") }
             TextButton(onLogout) { Text("Log out") }
         }
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("/", Modifier.clickable { path = "" }, style = MaterialTheme.typography.titleSmall)
+            val parts = path.split('/').filter { it.isNotEmpty() }
+            parts.forEachIndexed { i, part ->
+                val target = parts.take(i + 1).joinToString("/") + "/"
+                Text(" $part /", Modifier.clickable { path = target }, style = MaterialTheme.typography.titleSmall)
+            }
+        }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(8.dp)) }
-        LazyVerticalGrid(GridCells.Adaptive(120.dp), Modifier.fillMaxSize(), gridState,
-            contentPadding = PaddingValues(4.dp)) {
-            itemsIndexed(items, key = { i, f -> "$i${f.fileName}" }) { _, file ->
-                Card(Modifier.padding(4.dp).aspectRatio(1f).clickable {
-                    if (file.isDirectory) path = file.fileName else viewing = file
-                }) {
-                    Box(Modifier.fillMaxSize()) {
-                        file.thumbUrl?.let {
-                            AsyncImage(it, file.name, Modifier.fillMaxSize().clip(MaterialTheme.shapes.small), contentScale = ContentScale.Crop)
+        PullToRefreshBox(isRefreshing = loading && items.isNotEmpty() && next == null, onRefresh = { load(true, force = true) },
+            modifier = Modifier.fillMaxSize()) {
+            LazyVerticalGrid(GridCells.Adaptive(120.dp), Modifier.fillMaxSize(), gridState,
+                contentPadding = PaddingValues(4.dp)) {
+                itemsIndexed(items, key = { i, f -> "$i${f.fileName}" }) { _, file ->
+                    Card(Modifier.padding(4.dp).aspectRatio(1f).clickable {
+                        if (file.isDirectory) path = file.fileName else viewing = file
+                    }) {
+                        Box(Modifier.fillMaxSize()) {
+                            Text(
+                                when { file.isDirectory -> "\uD83D\uDCC1"; file.isAudio -> "\uD83C\uDFB5"
+                                    file.isVideo -> "\uD83C\uDFAC"; file.isImage -> "\uD83D\uDDBC"; else -> "\uD83D\uDCC4" },
+                                Modifier.align(Alignment.Center), style = MaterialTheme.typography.displaySmall
+                            )
+                            file.thumbUrl?.let {
+                                AsyncImage(it, file.name, Modifier.fillMaxSize().clip(MaterialTheme.shapes.small), contentScale = ContentScale.Crop)
+                            }
+                            Text(file.name, Modifier.align(Alignment.BottomStart).padding(4.dp),
+                                style = MaterialTheme.typography.labelSmall, maxLines = 1)
                         }
-                        Text(file.name, Modifier.align(Alignment.BottomStart).padding(4.dp),
-                            style = MaterialTheme.typography.labelSmall, maxLines = 1)
                     }
                 }
             }
+            if (loading && items.isEmpty()) CircularProgressIndicator(Modifier.align(Alignment.Center))
         }
     }
 }
@@ -247,9 +286,12 @@ fun Viewer(file: ArkaineFile, images: List<ArkaineFile>, onChange: (ArkaineFile?
 
     Box(Modifier.fillMaxSize()) {
         when {
-            file.isVideo || file.isAudio -> MediaPlayer(file.streamUrl)
+            file.isVideo || file.isAudio -> MediaPlayer(file, Modifier.fillMaxSize().statusBarsPadding().padding(top = 48.dp))
             file.isImage -> {
-                AsyncImage(file.streamUrl, file.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                var imageLoading by remember(file.fileName) { mutableStateOf(true) }
+                AsyncImage(file.streamUrl, file.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit,
+                    onState = { imageLoading = it is AsyncImagePainter.State.Loading })
+                if (imageLoading) CircularProgressIndicator(Modifier.align(Alignment.Center))
                 val index = images.indexOfFirst { it.fileName == file.fileName }
                 Row(Modifier.align(Alignment.BottomCenter).padding(16.dp)) {
                     TextButton({ images.getOrNull(index - 1)?.let(onChange) }, enabled = index > 0) { Text("Prev") }
@@ -268,15 +310,3 @@ fun Viewer(file: ArkaineFile, images: List<ArkaineFile>, onChange: (ArkaineFile?
     }
 }
 
-@Composable
-fun MediaPlayer(url: String) {
-    val context = LocalContext.current
-    val player = remember(url) {
-        val factory = DefaultMediaSourceFactory(OkHttpDataSource.Factory(context.arkaine.client))
-        ExoPlayer.Builder(context).setMediaSourceFactory(factory).build().apply {
-            setMediaItem(MediaItem.fromUri(url)); prepare(); playWhenReady = true
-        }
-    }
-    DisposableEffect(player) { onDispose { player.release() } }
-    AndroidView({ PlayerView(it).apply { this.player = player } }, Modifier.fillMaxSize())
-}

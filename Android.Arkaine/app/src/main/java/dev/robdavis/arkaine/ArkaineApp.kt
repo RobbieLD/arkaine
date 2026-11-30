@@ -8,6 +8,7 @@ import coil3.SingletonImageLoader
 import coil3.disk.DiskCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import dev.robdavis.arkaine.data.ArkaineApi
+import dev.robdavis.arkaine.data.ArkaineFile
 import dev.robdavis.arkaine.data.PersistentCookieJar
 import okhttp3.OkHttpClient
 import okio.Path.Companion.toOkioPath
@@ -19,6 +20,9 @@ class ArkaineApp : Application(), SingletonImageLoader.Factory {
     val client: OkHttpClient by lazy { OkHttpClient.Builder().cookieJar(cookieJar).build() }
 
     val api by lazy { ArkaineApi(client) { cookieJar.baseUrl } }
+
+    // Listings already opened this session, so revisiting a folder is instant; pull to refresh bypasses it.
+    val folderCache = mutableMapOf<String, Pair<List<ArkaineFile>, String?>>()
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =
         ImageLoader.Builder(context)
@@ -32,6 +36,7 @@ class ArkaineApp : Application(), SingletonImageLoader.Factory {
             .build()
 
     fun clearImageCache() {
+        folderCache.clear()
         val loader = SingletonImageLoader.get(this)
         loader.memoryCache?.clear()
         loader.diskCache?.clear()
