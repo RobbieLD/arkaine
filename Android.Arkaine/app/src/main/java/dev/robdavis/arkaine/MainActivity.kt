@@ -35,6 +35,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import coil3.request.ImageRequest
 import coil3.size.Size as CoilSize
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -228,6 +229,10 @@ fun BrowserScreen(onSignedOut: () -> Unit, onLogout: () -> Unit) {
 
     LaunchedEffect(path) { load(true) }
 
+    val audio = remember { AudioController(app) }
+    DisposableEffect(Unit) { onDispose { audio.release() } }
+    LaunchedEffect(viewing) { if (viewing != null) audio.player.pause() }
+
     val lastVisible by remember { derivedStateOf { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 } }
     LaunchedEffect(lastVisible, items.size, next) {
         if (next != null && lastVisible >= items.size - 6) load(false)
@@ -272,7 +277,9 @@ fun BrowserScreen(onSignedOut: () -> Unit, onLogout: () -> Unit) {
             modifier = Modifier.weight(1f).fillMaxWidth()) {
             LazyVerticalGrid(GridCells.Adaptive(120.dp), Modifier.fillMaxSize(), gridState,
                 contentPadding = PaddingValues(4.dp)) {
-                itemsIndexed(items, key = { i, f -> "$i${f.fileName}" }) { _, file ->
+                itemsIndexed(items, key = { i, f -> "$i${f.fileName}" },
+                    span = { _, f -> if (f.isAudio) GridItemSpan(maxLineSpan) else GridItemSpan(1) }) { _, file ->
+                    if (file.isAudio) { AudioRow(file, audio); return@itemsIndexed }
                     Card(Modifier.padding(4.dp).aspectRatio(1f).clickable {
                         if (file.isDirectory) path = file.fileName else viewing = file
                     }) {
