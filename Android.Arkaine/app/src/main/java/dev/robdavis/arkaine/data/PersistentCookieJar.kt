@@ -28,6 +28,10 @@ class PersistentCookieJar(context: Context) : CookieJar {
         get() = prefs.getBoolean(BIOMETRIC_LOCK, false)
         set(value) = prefs.edit().putBoolean(BIOMETRIC_LOCK, value).apply()
 
+    var username: String
+        get() = prefs.getString(USERNAME, "") ?: ""
+        set(value) = prefs.edit().putString(USERNAME, value).apply()
+
     init {
         for ((key, value) in prefs.all) {
             if (!key.contains('|') || value !is String) continue
@@ -67,5 +71,6 @@ class PersistentCookieJar(context: Context) : CookieJar {
     private companion object {
         const val BASE_URL = "baseUrl"
         const val BIOMETRIC_LOCK = "biometricLock"
+        const val USERNAME = "username"
     }
 }

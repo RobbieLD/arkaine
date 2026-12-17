@@ -13,7 +13,7 @@ private const val AUTHENTICATORS = BIOMETRIC_WEAK or DEVICE_CREDENTIAL
 fun FragmentActivity.canAuthenticate(): Boolean =
     BiometricManager.from(this).canAuthenticate(AUTHENTICATORS) == BiometricManager.BIOMETRIC_SUCCESS
 
-fun FragmentActivity.promptUnlock(onSuccess: () -> Unit, onFailure: (String) -> Unit = {}) {
+fun FragmentActivity.promptUnlock(onSuccess: () -> Unit, onFailure: (String) -> Unit = {}): BiometricPrompt {
     val prompt = BiometricPrompt(
         this,
         ContextCompat.getMainExecutor(this),
@@ -28,4 +28,5 @@ fun FragmentActivity.promptUnlock(onSuccess: () -> Unit, onFailure: (String) -> 
             .setAllowedAuthenticators(AUTHENTICATORS)
             .build()
     )
+    return prompt
 }

@@ -6,6 +6,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -51,7 +52,7 @@ class MainActivity : FragmentActivity() {
     }
 }
 
-private enum class Screen { Loading, Login, Browser }
+private enum class Screen { Loading, ConnectionError, Login, Browser }
 
 @Composable
 fun Root() {
@@ -60,13 +61,27 @@ fun Root() {
     val scope = rememberCoroutineScope()
     var screen by remember { mutableStateOf(Screen.Loading) }
     var locked by remember { mutableStateOf(false) }
+    var connectionError by remember { mutableStateOf<String?>(null) }
+    var sessionCheck by remember { mutableIntStateOf(0) }
 
-    fun lockEnabled() = app.cookieJar.biometricLock && activity.canAuthenticate()
+    fun lockEnabled() = app.cookieJar.biometricLock
 
-    LaunchedEffect(Unit) {
-        val signedIn = app.cookieJar.baseUrl.isNotBlank() && runCatching { app.api.isLoggedIn() }.getOrDefault(false)
-        locked = signedIn && lockEnabled()
-        screen = if (signedIn) Screen.Browser else Screen.Login
+    LaunchedEffect(sessionCheck) {
+        screen = Screen.Loading
+        try {
+            val signedIn = app.cookieJar.baseUrl.isNotBlank() && app.api.isLoggedIn()
+            locked = signedIn && lockEnabled()
+            if (!signedIn) {
+                app.cookieJar.clear()
+                app.clearImageCache()
+            }
+            screen = if (signedIn) Screen.Browser else Screen.Login
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            connectionError = e.message ?: "Could not connect to Arkaine"
+            screen = Screen.ConnectionError
+        }
     }
 
     // Re-lock whenever the app goes to the background.
@@ -90,7 +105,25 @@ fun Root() {
 
     when (screen) {
         Screen.Loading -> Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
-        Screen.Login -> LoginScreen { screen = Screen.Browser }
+        Screen.ConnectionError -> Column(
+            Modifier.fillMaxSize().padding(24.dp),
+            Arrangement.Center,
+            Alignment.CenterHorizontally
+        ) {
+            Text("Could not check your saved login", style = MaterialTheme.typography.titleLarge)
+            Text(connectionError.orEmpty(), color = MaterialTheme.colorScheme.error)
+            Button({ sessionCheck++ }) { Text("Retry") }
+            TextButton({
+                app.cookieJar.clear()
+                app.clearImageCache()
+                locked = false
+                screen = Screen.Login
+            }) { Text("Sign in again") }
+        }
+        Screen.Login -> LoginScreen {
+            locked = lockEnabled()
+            screen = Screen.Browser
+        }
         Screen.Browser -> Box(Modifier.fillMaxSize()) {
             // The browser stays composed under the lock so the current folder, scroll position and audio survive.
             BrowserScreen(onSignedOut = { locked = false; screen = Screen.Login }, onLogout = ::signOut)
@@ -103,20 +136,51 @@ fun Root() {
 fun LockScreen(onUnlocked: () -> Unit, onSignOut: () -> Unit) {
     val activity = LocalContext.current as FragmentActivity
     var message by remember { mutableStateOf<String?>(null) }
-    val unlock = { activity.promptUnlock(onUnlocked) { message = it } }
+    var prompting by remember { mutableStateOf(false) }
+    var autoPrompted by remember { mutableStateOf(false) }
+    var prompt by remember { mutableStateOf<androidx.biometric.BiometricPrompt?>(null) }
+    val canUnlock = activity.canAuthenticate()
+    val currentOnUnlocked by rememberUpdatedState(onUnlocked)
 
-    LaunchedEffect(Unit) { unlock() }
+    fun unlock() {
+        if (prompting || !activity.canAuthenticate()) return
+        message = null
+        prompting = true
+        prompt = activity.promptUnlock(
+            { prompting = false; currentOnUnlocked() },
+            { prompting = false; message = it }
+        )
+    }
+
+    DisposableEffect(activity) {
+        fun autoUnlock() {
+            if (!autoPrompted) {
+                autoPrompted = true
+                unlock()
+            }
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) autoUnlock()
+        }
+        activity.lifecycle.addObserver(observer)
+        if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) autoUnlock()
+        onDispose {
+            activity.lifecycle.removeObserver(observer)
+            prompt?.cancelAuthentication()
+        }
+    }
     BackHandler { activity.finish() }
 
-    // Opaque surface hides the content underneath and swallows its touches.
     Surface(Modifier.fillMaxSize()) {
-    Column(Modifier.fillMaxSize().padding(24.dp), Arrangement.Center, Alignment.CenterHorizontally) {
-        Text("Arkaine is locked", style = MaterialTheme.typography.headlineSmall)
-        message?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp)) }
-        Spacer(Modifier.height(16.dp))
-        Button({ unlock() }) { Text("Unlock") }
-        TextButton(onSignOut) { Text("Sign out") }
-    }
+        Column(Modifier.fillMaxSize().padding(24.dp), Arrangement.Center, Alignment.CenterHorizontally) {
+            Text("Unlock your saved login", style = MaterialTheme.typography.headlineSmall)
+            Text("Use your fingerprint, another enrolled biometric, or your device screen lock.")
+            if (!canUnlock) Text("Device authentication is unavailable. Set it up in Android settings or sign out and log in again.")
+            message?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp)) }
+            Spacer(Modifier.height(16.dp))
+            Button({ unlock() }, enabled = canUnlock && !prompting) { Text("Unlock") }
+            TextButton(onSignOut) { Text("Sign out") }
+        }
     }
 }
 
@@ -124,25 +188,51 @@ fun LockScreen(onUnlocked: () -> Unit, onSignOut: () -> Unit) {
 fun LoginScreen(onDone: () -> Unit) {
     val app = LocalContext.current.arkaine
     val scope = rememberCoroutineScope()
+    val activity = LocalContext.current as FragmentActivity
     var server by remember { mutableStateOf(app.cookieJar.baseUrl) }
-    var user by remember { mutableStateOf("") }
+    var user by remember { mutableStateOf(app.cookieJar.username) }
     var pass by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var needsCode by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var useBiometrics by remember { mutableStateOf(app.cookieJar.biometricLock) }
+    val biometricAvailable = activity.canAuthenticate()
 
-    Column(Modifier.fillMaxSize().padding(24.dp), Arrangement.Center) {
+    fun finishLogin() {
+        app.cookieJar.username = user.trim()
+        app.cookieJar.biometricLock = useBiometrics
+        pass = ""
+        code = ""
+        onDone()
+    }
+
+    Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(24.dp), Arrangement.Center) {
         Text("Arkaine", style = MaterialTheme.typography.headlineLarge)
         Spacer(Modifier.height(16.dp))
         if (!needsCode) {
-            OutlinedTextField(server, { server = it }, label = { Text("Server URL (https://...)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(user, { user = it }, label = { Text("Username") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(server, { server = it }, label = { Text("Server URL (https://...)") }, singleLine = true,
+                enabled = !busy, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(user, { user = it }, label = { Text("Username") }, singleLine = true,
+                enabled = !busy, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(pass, { pass = it }, label = { Text("Password") }, singleLine = true,
-                visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                enabled = !busy, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
         } else {
-            OutlinedTextField(code, { code = it }, label = { Text("Authentication code") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(code, { code = it }, label = { Text("Authentication code") }, singleLine = true,
+                enabled = !busy, modifier = Modifier.fillMaxWidth())
         }
+        Text("Your login is saved securely on this device until it expires or you sign out.",
+            style = MaterialTheme.typography.bodySmall)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(
+                checked = useBiometrics,
+                onCheckedChange = { useBiometrics = it },
+                enabled = !busy && (biometricAvailable || useBiometrics)
+            )
+            Text("Unlock saved login with fingerprint / device lock")
+        }
+        if (!biometricAvailable) Text("Set up a fingerprint or screen lock in Android settings to enable this.",
+            style = MaterialTheme.typography.bodySmall)
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Spacer(Modifier.height(16.dp))
         Button(enabled = !busy, onClick = {
@@ -150,13 +240,20 @@ fun LoginScreen(onDone: () -> Unit) {
             scope.launch {
                 try {
                     if (!needsCode) {
-                        if (!server.startsWith("https://")) throw IllegalArgumentException("Server URL must start with https://")
-                        app.cookieJar.baseUrl = server
-                        if (app.api.login(user, pass, true)) needsCode = true else onDone()
+                        val serverUrl = server.trim().trimEnd('/')
+                        if (!serverUrl.startsWith("https://")) throw IllegalArgumentException("Server URL must start with https://")
+                        if (serverUrl != app.cookieJar.baseUrl) {
+                            app.cookieJar.clear()
+                            app.clearImageCache()
+                        }
+                        app.cookieJar.baseUrl = serverUrl
+                        if (app.api.login(user.trim(), pass, true)) needsCode = true else finishLogin()
                     } else {
                         app.api.twoFactor(code, true)
-                        onDone()
+                        finishLogin()
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: UnauthorizedException) {
                     error = "Invalid credentials"
                 } catch (e: Exception) {
